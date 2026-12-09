@@ -35,6 +35,13 @@ export class Weather {
     this.timer = 180;
   }
 
+  /** Jump straight to a weather state (QA captures). */
+  snap(kind) {
+    this.force(kind);
+    const K = KINDS[kind];
+    this.storm = K.storm; this.fog = K.fog; this.windStrength = K.wind;
+  }
+
   _next() {
     const r = Math.random();
     const prev = this.kind;
@@ -88,6 +95,7 @@ export class Weather {
     geo.setAttribute('position', new THREE.BufferAttribute(this.rainPos, 3).setUsage(THREE.DynamicDrawUsage));
     this.rainMat = new THREE.LineBasicMaterial({ color: '#e6efff', transparent: true, opacity: 0, depthWrite: false });
     this.rain = new THREE.LineSegments(geo, this.rainMat);
+    this.rain.renderOrder = 3; // after the sea, or the water hides every drop in front of it
     this.rain.frustumCulled = false;
     this.rain.visible = false;
     this.scene.add(this.rain);

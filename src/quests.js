@@ -41,6 +41,9 @@ export class Treasure {
     this.scene = scene;
     this.events = events;
     this.maps = [];
+    // A single persistent light: adding/removing lights forces every material to recompile.
+    this.light = new THREE.PointLight('#ffcf4d', 0, 30, 1.5);
+    scene.add(this.light);
   }
 
   load(list) {
@@ -111,6 +114,7 @@ export class Treasure {
     const bubbles = Array.from({ length: 10 }, () => {
       const b = new THREE.Mesh(bubbleGeo, bubbleMat);
       b.userData = { a: Math.random() * 6.28, r: Math.random() * 2.2, t: Math.random() };
+      b.renderOrder = 2; // after the sea, so the water doesn't paint over them
       g.add(b);
       return b;
     });
@@ -122,12 +126,9 @@ export class Treasure {
     chest.add(body, lidPivot);
     chest.position.y = -6;
     chest.scale.setScalar(1.3);
-    const glow = new THREE.PointLight('#ffcf4d', 0, 30, 1.5);
-    glow.position.y = 2;
-    chest.add(glow);
     g.add(pillar, chest);
     this.scene.add(g);
-    m.marker = { g, pillar, bubbles, chest, lidPivot, glow };
+    m.marker = { g, pillar, bubbles, chest, lidPivot };
   }
 
   _dropMarker(m) {
@@ -148,6 +149,7 @@ export class Treasure {
   }
 
   update(pos, dt, time, islands) {
+    let glow = 0;
     for (let i = this.maps.length - 1; i >= 0; i--) {
       const m = this.maps[i];
       const d = Math.hypot(m.x - pos.x, m.z - pos.z);
@@ -180,11 +182,13 @@ export class Treasure {
         mk.chest.position.y = lerp(-6, base + 0.2, 1 - Math.pow(1 - rise, 3));
         mk.chest.rotation.y += dt * 0.6;
         mk.lidPivot.rotation.x = -clamp((m.t - 1.4) / 0.6, 0, 1) * 1.9;
-        mk.glow.intensity = clamp((m.t - 1.4) / 0.5, 0, 1) * 220;
+        glow = clamp((m.t - 1.4) / 0.5, 0, 1) * 220;
+        this.light.position.set(m.x, mk.chest.position.y + 2.6, m.z);
         if (m.state === 'rising' && m.t > 2.0) { m.state = 'open'; this.events.onChestOpen(m); }
-        if (m.t > 7) { m.state = 'done'; this._dropMarker(m); this.maps.splice(i, 1); }
+        if (m.t > 7) { m.state = 'done'; this._dropMarker(m); this.maps.splice(i, 1); glow = 0; }
       }
     }
+    this.light.intensity = glow;
   }
 }
 

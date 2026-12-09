@@ -40,10 +40,82 @@ ${WAVES.map((w) => `  g += ${f(w.amp * w.k)} * vec2(${f(w.dx)}, ${f(w.dz)}) * co
 }
 `;
 
-export const MAX_ISLANDS = 16;
-const OCEAN_SIZE = 3200;
-const OCEAN_SEGS = 320;
-export const OCEAN_GRID = OCEAN_SIZE / OCEAN_SEGS;
+export const MAX_ISLANDS = 12;
+const OCEAN_HALF = 1600;
+const OCEAN_SEGS = 220;
+const OCEAN_C = 0.1; // share of linear spacing: small = denser near the boat
+export const OCEAN_GRID = OCEAN_HALF * OCEAN_C * (2 / OCEAN_SEGS); // ~1.45 m cells at the centre
+
+// One grid whose spacing grows with distance: ~1.5 m cells near the boat, ~50 m at
+// the horizon. Half the triangles of a uniform grid, smoother near waves, no cracks.
+function oceanGeometry() {
+  const n = OCEAN_SEGS + 1;
+  const map = (u) => Math.sign(u) * OCEAN_HALF * (OCEAN_C * Math.abs(u) + (1 - OCEAN_C) * Math.abs(u) ** 4);
+  const pos = new Float32Array(n * n * 3);
+  for (let j = 0; j < n; j++) {
+    const z = map(j / OCEAN_SEGS * 2 - 1);
+    for (let i = 0; i < n; i++) {
+      const k = (j * n + i) * 3;
+      pos[k] = map(i / OCEAN_SEGS * 2 - 1); pos[k + 1] = 0; pos[k + 2] = z;
+    }
+  }
+  const idx = new Uint32Array(OCEAN_SEGS * OCEAN_SEGS * 6);
+  let o = 0;
+  for (let j = 0; j < OCEAN_SEGS; j++) {
+    for (let i = 0; i < OCEAN_SEGS; i++) {
+      const a = j * n + i, b = a + 1, c = a + n, d = c + 1;
+      idx[o++] = a; idx[o++] = c; idx[o++] = b;
+      idx[o++] = b; idx[o++] = c; idx[o++] = d;
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  g.setIndex(new THREE.BufferAttribute(idx, 1));
+  return g;
+}
+
+// Tileable ripple normals baked once from periodic value-noise fBm.
+let normalTex = null;
+export function waterNormalTexture() {
+  if (normalTex) return normalTex;
+  const S = 256;
+  const h = new Float32Array(S * S);
+  let seed = 1337;
+  const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+  for (const [cells, amp] of [[8, 1], [16, 0.55], [32, 0.3], [64, 0.15]]) {
+    const g = Array.from({ length: cells * cells }, rnd);
+    const at = (x, y) => g[((y % cells + cells) % cells) * cells + ((x % cells + cells) % cells)];
+    for (let y = 0; y < S; y++) {
+      for (let x = 0; x < S; x++) {
+        const fx = (x / S) * cells, fy = (y / S) * cells;
+        const ix = Math.floor(fx), iy = Math.floor(fy);
+        let tx = fx - ix, ty = fy - iy;
+        tx = tx * tx * (3 - 2 * tx); ty = ty * ty * (3 - 2 * ty);
+        const v = (at(ix, iy) * (1 - tx) + at(ix + 1, iy) * tx) * (1 - ty) + (at(ix, iy + 1) * (1 - tx) + at(ix + 1, iy + 1) * tx) * ty;
+        h[y * S + x] += v * amp;
+      }
+    }
+  }
+  const data = new Uint8Array(S * S * 4);
+  for (let y = 0; y < S; y++) {
+    for (let x = 0; x < S; x++) {
+      const dx = h[y * S + ((x + 1) % S)] - h[y * S + ((x - 1 + S) % S)];
+      const dy = h[((y + 1) % S) * S + x] - h[((y - 1 + S) % S) * S + x];
+      const nx = -dx * 6, ny = -dy * 6, l = Math.hypot(nx, ny, 1);
+      const k = (y * S + x) * 4;
+      data[k] = (nx / l * 0.5 + 0.5) * 255; data[k + 1] = (ny / l * 0.5 + 0.5) * 255;
+      data[k + 2] = (1 / l * 0.5 + 0.5) * 255; data[k + 3] = h[y * S + x] / 2 * 255;
+    }
+  }
+  normalTex = new THREE.DataTexture(data, S, S, THREE.RGBAFormat);
+  normalTex.wrapS = normalTex.wrapT = THREE.RepeatWrapping;
+  normalTex.magFilter = THREE.LinearFilter;
+  normalTex.minFilter = THREE.LinearMipmapLinearFilter;
+  normalTex.generateMipmaps = true;
+  normalTex.anisotropy = 4;
+  normalTex.needsUpdate = true;
+  return normalTex;
+}
 
 // Shared environment colours (sky + water read the same instances).
 export function createEnvUniforms() {
@@ -64,8 +136,7 @@ export function createEnvUniforms() {
 }
 
 export function createOcean(env) {
-  const geo = new THREE.PlaneGeometry(OCEAN_SIZE, OCEAN_SIZE, OCEAN_SEGS, OCEAN_SEGS);
-  geo.rotateX(-Math.PI / 2);
+  const geo = oceanGeometry();
 
   const uniforms = {
     ...env,
@@ -73,25 +144,32 @@ export function createOcean(env) {
     uShallow: { value: new THREE.Color() },
     uFoam: { value: new THREE.Color() },
     uIslands: { value: Array.from({ length: MAX_ISLANDS }, () => new THREE.Vector4()) },
+    tNormal: { value: waterNormalTexture() },
   };
 
   const mat = new THREE.ShaderMaterial({
     uniforms,
     transparent: true,
+    // The sea doesn't write depth: foam, wake, shadows and ripples drawn on top of it
+    // would otherwise z-fight its (differently tessellated) surface and flicker.
+    depthWrite: false,
     vertexShader: `
       uniform float uTime;
       varying vec3 vWorld;
       ${WAVE_GLSL}
       void main() {
         vec4 wp = modelMatrix * vec4(position, 1.0);
-        wp.y += waveH(wp.xz, uTime);
+        // Flatten the swell far away: the sparse outer grid moves with the boat and would
+        // otherwise resample the waves at new points every snap (horizon shimmer).
+        wp.y += waveH(wp.xz, uTime) * (1.0 - smoothstep(500.0, 1000.0, length(position.xz)));
         vWorld = wp.xyz;
         gl_Position = projectionMatrix * viewMatrix * wp;
       }
     `,
     fragmentShader: `
-      uniform float uTime, uFogDensity, uStorm, uFlash;
+      uniform float uTime, uFogDensity, uStorm, uFlash, uNight;
       uniform vec3 uHorizon, uZenith, uLightDir, uLightColor, uDeep, uShallow, uFoam;
+      uniform sampler2D tNormal;
       uniform vec4 uIslands[${MAX_ISLANDS}];
       varying vec3 vWorld;
       ${WAVE_GLSL}
@@ -105,17 +183,14 @@ export function createOcean(env) {
         // Analytic normal: big swell + small ripples that fade with distance.
         vec2 g = waveGrad(p, uTime);
         float df = exp(-dist * 0.007);
-        // Warp the ripple domain so highlights break up organically instead of in a lattice.
-        vec2 rp = p + 5.0 * vec2(sin(p.y * 0.043 + uTime * 0.21) + sin(p.x * 0.017 - uTime * 0.1),
-                                 cos(p.x * 0.037 - uTime * 0.17) + cos(p.y * 0.021 + uTime * 0.13));
-        vec2 d = vec2(0.0);
-        d += 0.085 * vec2(0.96, 0.29) * cos(dot(rp, vec2(0.96, 0.29)) * 0.83 + uTime * 1.7);
-        d += 0.080 * vec2(-0.51, 0.86) * cos(dot(rp, vec2(-0.51, 0.86)) * 1.27 - uTime * 2.1);
-        d += 0.065 * vec2(0.37, -0.93) * cos(dot(rp, vec2(0.37, -0.93)) * 2.11 + uTime * 2.9);
-        d += 0.050 * vec2(-0.89, -0.45) * cos(dot(rp, vec2(-0.89, -0.45)) * 3.43 + uTime * 3.4);
-        d += 0.040 * vec2(0.71, 0.70) * cos(dot(rp, vec2(0.71, 0.70)) * 5.19 - uTime * 4.1);
-        d += 0.030 * vec2(-0.17, 0.98) * cos(dot(rp, vec2(-0.17, 0.98)) * 7.31 + uTime * 5.0);
-        g += d * df * (1.0 + uStorm * 0.45);
+        // Ripples: two scrolling layers of a baked noise normal map (mipmapped, so
+        // the far sea calms down instead of aliasing into stripes).
+        vec4 t1 = texture2D(tNormal, p * 0.031 + vec2(uTime * 0.011, uTime * 0.007));
+        vec4 t2 = texture2D(tNormal, p * 0.083 + vec2(-uTime * 0.019, uTime * 0.013));
+        vec4 t3 = texture2D(tNormal, p * 0.0065 + vec2(uTime * 0.003, -uTime * 0.002));
+        vec2 d = (t1.xy * 2.0 - 1.0) * 0.55 + (t2.xy * 2.0 - 1.0) * 0.4 + (t3.xy * 2.0 - 1.0) * 0.35;
+        float rippleK = mix(0.25, 1.0, df) * (0.85 + uStorm * 0.9);
+        g += d * rippleK;
         vec3 N = normalize(vec3(-g.x, 1.0, -g.y));
 
         // Shallows and surf around the nearest islands.
@@ -139,14 +214,20 @@ export function createOcean(env) {
 
         vec3 base = mix(uDeep, uShallow, shore * 0.9);
         float h = waveH(p, uTime);
-        base = mix(base, uShallow, smoothstep(0.35, 1.05, h) * 0.22);
+        float crest = smoothstep(0.2, 1.0, h / max(uWaveAmp, 0.01));
+        // light glowing through the thin top of each swell
+        base = mix(base, uShallow * 1.15, crest * (0.3 - uNight * 0.2));
+        // storm whitecaps ride the crests
+        float capN = texture2D(tNormal, p * 0.21 + vec2(uTime * 0.05, -uTime * 0.03)).w;
+        float capS = smoothstep(0.86, 1.0, crest * 0.45 + capN * 0.55 + t2.w * 0.25);
+        foam = max(foam, capS * uStorm * 0.7 * mix(0.15, 1.0, df));
 
         float fres = 0.02 + 0.98 * pow(1.0 - max(dot(N, V), 0.0), 5.0);
         vec3 R = reflect(-V, N);
         R.y = abs(R.y);
         vec3 sky = mix(uHorizon, uZenith, pow(R.y, 0.5));
-        float spec = pow(max(dot(R, uLightDir), 0.0), 220.0) * 1.6
-                   + pow(max(dot(R, uLightDir), 0.0), 28.0) * 0.12;
+        float rl = max(dot(R, uLightDir), 0.0);
+        float spec = (pow(rl, 220.0) * 1.6 + pow(rl, 28.0) * 0.12) * (1.0 + uNight * 3.0);
 
         vec3 col = mix(base, sky, fres * 0.85) + uLightColor * spec;
         col += vec3(0.65, 0.72, 1.0) * uFlash * (0.08 + fres * 0.5);
@@ -245,7 +326,7 @@ export function createWake(env, foamColor) {
   geo.instanceCount = MAX;
 
   const mat = new THREE.ShaderMaterial({
-    uniforms: { uTime: env.uTime, uWaveAmp: env.uWaveAmp, uFoam: foamColor },
+    uniforms: { uTime: env.uTime, uWaveAmp: env.uWaveAmp, uFoam: foamColor, tNormal: { value: waterNormalTexture() } },
     transparent: true,
     depthWrite: false,
     vertexShader: `
@@ -253,10 +334,12 @@ export function createWake(env, foamColor) {
       attribute vec2 aOff;
       attribute vec2 aSA;
       varying vec2 vUv;
+      varying vec2 vSeed;
       varying float vA;
       ${WAVE_GLSL}
       void main() {
         vUv = uv;
+        vSeed = aOff * 0.017;
         vA = aSA.y;
         vec2 p = aOff + position.xz * aSA.x;
         vec3 wp = vec3(p.x, waveH(p, uTime) + 0.07, p.y);
@@ -265,10 +348,15 @@ export function createWake(env, foamColor) {
     `,
     fragmentShader: `
       uniform vec3 uFoam;
+      uniform sampler2D tNormal;
       varying vec2 vUv;
+      varying vec2 vSeed;
       varying float vA;
       void main() {
-        float a = smoothstep(0.5, 0.18, length(vUv - 0.5)) * vA;
+        // Broken, bubbly foam instead of a perfect disc.
+        float r = length(vUv - 0.5) * 2.0;
+        float n = texture2D(tNormal, vUv * 0.45 + vSeed).w;
+        float a = smoothstep(0.2, 0.55, (1.0 - r) * 0.85 + n * 0.55 - 0.35) * vA;
         gl_FragColor = vec4(uFoam, a);
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
@@ -304,4 +392,151 @@ export function createWake(env, foamColor) {
       aSA.needsUpdate = true;
     },
   };
+}
+
+// ---------------------------------------------------------------------------
+// Continuous foam wake: a ribbon of points dropped behind the stern that
+// spreads into a V and fades, foamy at the edges and churned in the middle.
+// ---------------------------------------------------------------------------
+export function createTrail(env, foamColor) {
+  const N = 110;
+  const pts = [];
+  const pos = new Float32Array(N * 2 * 3);
+  const dat = new Float32Array(N * 2 * 3);
+  const geo = new THREE.BufferGeometry();
+  const aPos = new THREE.BufferAttribute(pos, 3).setUsage(THREE.DynamicDrawUsage);
+  const aDat = new THREE.BufferAttribute(dat, 3).setUsage(THREE.DynamicDrawUsage);
+  geo.setAttribute('position', aPos);
+  geo.setAttribute('aData', aDat);
+  const idx = [];
+  for (let i = 0; i < N - 1; i++) { const a = i * 2; idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2); }
+  geo.setIndex(idx);
+  const mat = new THREE.ShaderMaterial({
+    uniforms: { uTime: env.uTime, uWaveAmp: env.uWaveAmp, uFoam: foamColor, tNormal: { value: waterNormalTexture() } },
+    transparent: true, depthWrite: false, side: THREE.DoubleSide,
+    vertexShader: `
+      uniform float uTime;
+      attribute vec3 aData;
+      varying vec3 vData;
+      varying vec2 vP;
+      ${WAVE_GLSL}
+      void main() {
+        vData = aData; vP = position.xz;
+        vec3 wp = vec3(position.x, waveH(position.xz, uTime) + 0.06, position.z);
+        gl_Position = projectionMatrix * viewMatrix * vec4(wp, 1.0);
+      }`,
+    fragmentShader: `
+      uniform vec3 uFoam; uniform sampler2D tNormal; uniform float uTime;
+      varying vec3 vData; varying vec2 vP;
+      void main() {
+        float across = abs(vData.x);
+        float age = clamp(vData.y, 0.0, 1.0);
+        float n = texture2D(tNormal, vP * 0.09 + vec2(uTime * 0.01, 0.0)).w;
+        float n2 = texture2D(tNormal, vP * 0.23 - vec2(0.0, uTime * 0.02)).w;
+        // Kelvin-style wake: two thin diverging foam lines plus a churned centre
+        // that is widest right behind the stern and dissolves quickly.
+        float edge = smoothstep(0.84, 0.95, across) * (1.0 - smoothstep(0.95, 1.0, across));
+        edge *= (0.4 + 0.6 * smoothstep(0.35, 0.8, n2 * 0.7 + n * 0.5)) * (1.0 - age * 0.6);
+        float coreW = mix(0.55, 0.18, age);
+        float core = (1.0 - smoothstep(0.0, coreW, across)) * smoothstep(0.3, 0.72, n * 0.75 + n2 * 0.45);
+        core *= (1.0 - age) * (1.0 - age);
+        float foam = edge * 0.6 + core;
+        float fade = (1.0 - age) * vData.z * smoothstep(0.0, 0.03, age);
+        float a = clamp(foam * fade, 0.0, 1.0) * 0.8;
+        if (a < 0.01) discard;
+        gl_FragColor = vec4(uFoam, a);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }`,
+  });
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.frustumCulled = false;
+  mesh.renderOrder = 2;
+  const LIFE = 7;
+  let dropT = 0;
+  return {
+    mesh,
+    clear() { pts.length = 0; },
+    update(dt, x, z, heading, speed) {
+      for (const p of pts) p.age += dt;
+      while (pts.length && pts[pts.length - 1].age > LIFE) pts.pop();
+      dropT -= dt;
+      const last = pts[0];
+      const moved = last ? Math.hypot(x - last.x, z - last.z) : 99;
+      if (Math.abs(speed) > 1.2 && (moved > 1.6 || dropT <= 0)) {
+        dropT = 0.2;
+        pts.unshift({ x, z, h: heading, age: 0, k: Math.min(1, Math.abs(speed) / 18) });
+        if (pts.length > N) pts.pop();
+      }
+      // The newest point follows the stern so the ribbon stays attached.
+      if (pts.length && Math.abs(speed) > 0.5) { pts[0].x = x; pts[0].z = z; pts[0].h = heading; }
+      for (let i = 0; i < N; i++) {
+        const p = pts[Math.min(i, pts.length - 1)];
+        const o = i * 6;
+        if (!p) { dat[o + 2] = dat[o + 5] = 0; continue; }
+        const t = p.age / LIFE;
+        const w = 1.0 + p.age * (1.0 + p.k * 4.2);
+        const rx = Math.cos(p.h), rz = -Math.sin(p.h);
+        pos[o] = p.x + rx * w; pos[o + 1] = 0; pos[o + 2] = p.z + rz * w;
+        pos[o + 3] = p.x - rx * w; pos[o + 4] = 0; pos[o + 5] = p.z - rz * w;
+        const live = i < pts.length ? p.k : 0;
+        dat[o] = 1; dat[o + 1] = t; dat[o + 2] = live;
+        dat[o + 3] = -1; dat[o + 4] = t; dat[o + 5] = live;
+      }
+      aPos.needsUpdate = true;
+      aDat.needsUpdate = true;
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Far layer: hazy silhouettes of distant high islands ringing the horizon.
+// Follows the camera so it always sits "at the edge of the world".
+// ---------------------------------------------------------------------------
+export function createHorizon(env) {
+  const N = 360, R = 2700;
+  const pos = [], shade = [];
+  let seed = 9;
+  const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+  // a handful of island ranges, each a cluster of peaks
+  const ranges = Array.from({ length: 9 }, () => ({ a: rnd() * Math.PI * 2, w: 0.12 + rnd() * 0.25, h: 40 + rnd() * 120, far: rnd() }));
+  const heightAt = (a) => {
+    let h = 0;
+    for (const r of ranges) {
+      let d = Math.abs(a - r.a); d = Math.min(d, Math.PI * 2 - d);
+      if (d > r.w) continue;
+      const k = 1 - d / r.w;
+      const bumps = 0.75 + 0.25 * Math.sin(a * 53 + r.h) + 0.15 * Math.sin(a * 131 + r.a * 7);
+      h = Math.max(h, r.h * k * k * (3 - 2 * k) * bumps);
+    }
+    return h;
+  };
+  for (let i = 0; i < N; i++) {
+    const a0 = (i / N) * Math.PI * 2, a1 = ((i + 1) / N) * Math.PI * 2;
+    const h0 = heightAt(a0), h1 = heightAt(a1);
+    if (h0 < 1 && h1 < 1) continue;
+    const x0 = Math.sin(a0) * R, z0 = Math.cos(a0) * R, x1 = Math.sin(a1) * R, z1 = Math.cos(a1) * R;
+    pos.push(x0, -40, z0, x1, -40, z1, x1, h1, z1, x0, -40, z0, x1, h1, z1, x0, h0, z0);
+    shade.push(0, 0, 1, 0, 1, 1);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('aShade', new THREE.Float32BufferAttribute(shade, 1));
+  const mat = new THREE.ShaderMaterial({
+    uniforms: { uHorizon: env.uHorizon, uZenith: env.uZenith, uNight: env.uNight, uStorm: env.uStorm, uAlpha: { value: 1 } },
+    transparent: true, depthWrite: false, side: THREE.DoubleSide,
+    vertexShader: `attribute float aShade; varying float vShade; void main(){ vShade = aShade; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+    fragmentShader: `uniform vec3 uHorizon, uZenith; uniform float uNight, uStorm, uAlpha; varying float vShade;
+      void main(){
+        vec3 tone = mix(uHorizon, uZenith, 0.55) * mix(0.72, 0.55, uNight);
+        vec3 col = mix(uHorizon, tone, 0.42 + vShade * 0.18);
+        gl_FragColor = vec4(col, uAlpha * (1.0 - uStorm * 0.85));
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }`,
+  });
+  const mesh = new THREE.Mesh(g, mat);
+  mesh.frustumCulled = false;
+  mesh.renderOrder = -8;
+  return { mesh, mat };
 }

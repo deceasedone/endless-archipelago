@@ -24,7 +24,7 @@ function blank() {
     creatures: {}, fish: {},
     stats: { shrines: 0, bottles: 0, leagues: 0, fish: 0, gates: 0, trials: 0, chests: 0, nightShrines: 0, stormLeagues: 0, topKnots: 0, seconds: 0 },
     milestones: {}, bounties: null, highscores: { voyage: [], daily: [], lantern: [] }, daily: {}, regattaBest: null,
-    worlds: {}, seed: DEFAULT_SEED, tod: 0.34, quality: 'high', seenIntro: false,
+    worlds: {}, seed: DEFAULT_SEED, tod: 0.34, quality: null, seenIntro: false,
   };
 }
 

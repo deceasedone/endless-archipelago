@@ -4,9 +4,11 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
-import { createEnvUniforms, createOcean, createSky, createWake, waveHeight, waveState, OCEAN_GRID, MAX_ISLANDS } from './ocean.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { FXAAShader } from 'three/addons/shaders/FXAAShader.js';
+import { createEnvUniforms, createOcean, createSky, createWake, createTrail, createHorizon, waveHeight, waveState, OCEAN_GRID, MAX_ISLANDS } from './ocean.js';
 import { Boat, pointOfSail } from './boat.js';
-import { Archipelago, CELL, TRIALS } from './archipelago.js';
+import { Archipelago, CELL, islandUniforms, lighthouseBeamMat } from './archipelago.js';
 import { GameAudio } from './audio.js';
 import { Weather } from './weather.js';
 import { Wildlife } from './wildlife.js';
@@ -28,18 +30,31 @@ const canvas = document.getElementById('game');
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.05;
+renderer.info.autoReset = false; // count every pass in a frame, reset once per frame
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFShadowMap;
 
 const scene = new THREE.Scene();
 scene.fog = new THREE.FogExp2('#a8d8f0', 0.0013);
-const camera = new THREE.PerspectiveCamera(58, 1, 0.5, 7000);
+// Near 1 m / far 3.6 km: the camera never gets closer than ~10 m to anything, and the sky
+// dome (3 km) and horizon ring (2.7 km) fit inside, so depth precision goes where it's needed.
+const camera = new THREE.PerspectiveCamera(58, 1, 1, 3600);
 
 const env = createEnvUniforms();
 const sky = createSky(env);
 const ocean = createOcean(env);
 const wake = createWake(env, ocean.uniforms.uFoam);
-scene.add(sky, ocean.mesh, wake.mesh);
+const trail = createTrail(env, ocean.uniforms.uFoam);
+const horizon = createHorizon(env);
+scene.add(sky, horizon.mesh, ocean.mesh, wake.mesh, trail.mesh);
+
+// Soft studio IBL so glossy and metal parts (brass, wet hulls, crystals) read as materials.
+{
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+  scene.environmentIntensity = 0.3;
+  pmrem.dispose();
+}
 
 const seabed = new THREE.Mesh(new THREE.PlaneGeometry(3200, 3200).rotateX(-Math.PI / 2), new THREE.MeshLambertMaterial({ color: '#3fa7a3' }));
 seabed.position.y = -5.6;
@@ -55,9 +70,13 @@ sun.shadow.normalBias = 0.6;
 scene.add(hemi, sun, sun.target);
 
 // ---- post-processing ----------------------------------------------------------------
-const composer = new EffectComposer(renderer);
+// HDR (half-float) target so only true emissives (> threshold) bloom. No MSAA here:
+// multisampled half-float targets render blank on some GPU/driver combos (seen on
+// AMD + ANGLE/D3D11, the "blue screen"), so anti-aliasing comes from an FXAA pass instead.
+const hdrTarget = new THREE.WebGLRenderTarget(256, 256, { type: THREE.HalfFloatType });
+const composer = new EffectComposer(renderer, hdrTarget);
 composer.addPass(new RenderPass(scene, camera));
-const bloom = new UnrealBloomPass(new THREE.Vector2(256, 256), 0.42, 0.55, 0.88);
+const bloom = new UnrealBloomPass(new THREE.Vector2(256, 256), 0.5, 0.4, 1.3);
 composer.addPass(bloom);
 composer.addPass(new OutputPass());
 const grade = new ShaderPass({
@@ -67,13 +86,30 @@ const grade = new ShaderPass({
     void main(){ vec4 c = texture2D(tDiffuse, vUv); vec2 d = vUv - 0.5;
       float v = 1.0 - dot(d, d) * uVignette * 2.4;
       c.rgb = c.rgb * v + vec3(0.8, 0.85, 1.0) * uFlash * 0.18;
-      gl_FragColor = c; }`,
+      gl_FragColor = vec4(c.rgb, 1.0); }`,
 });
 composer.addPass(grade);
+const fxaa = new ShaderPass(FXAAShader);
+composer.addPass(fxaa);
 
-let quality = profile.d.quality || 'high';
+// Quality tiers: high = HDR bloom + FXAA at DPR 1.5, medium = HDR bloom + FXAA at DPR 1.25,
+// low = direct render (canvas MSAA) at DPR 1 with a smaller shadow map.
+const QUALITY = {
+  high: { label: 'High', dpr: 1.5, post: true, shadow: 2048 },
+  medium: { label: 'Balanced', dpr: 1.25, post: true, shadow: 1024 },
+  low: { label: 'Performance', dpr: 1, post: false, shadow: 1024 },
+};
+const QUALITY_ORDER = ['high', 'medium', 'low'];
+// Phones and tablets start on Balanced; desktops on High. Auto-detect lowers it if frames run slow.
+const touchDevice = matchMedia('(pointer: coarse)').matches || innerWidth < 800;
+let quality = QUALITY[profile.d.quality] ? profile.d.quality : (touchDevice ? 'medium' : 'high');
 function applyQuality() {
-  renderer.setPixelRatio(quality === 'high' ? Math.min(devicePixelRatio, 2) : 1);
+  const q = QUALITY[quality];
+  renderer.setPixelRatio(Math.min(devicePixelRatio, q.dpr));
+  if (sun.shadow.mapSize.x !== q.shadow) {
+    sun.shadow.mapSize.set(q.shadow, q.shadow);
+    if (sun.shadow.map) { sun.shadow.map.dispose(); sun.shadow.map = null; }
+  }
   resize();
 }
 
@@ -432,6 +468,7 @@ function startMode(m, { begin = true } = {}) {
     tod = 0.0;
   }
   boat.position.set(start.x, 0, start.z);
+  trail.clear();
   boat.heading = start.h || 0;
   boat.speed = 0;
   boat.turnRate = 0;
@@ -595,7 +632,7 @@ addEventListener('keydown', (e) => {
     return;
   }
   if (e.code === 'KeyM') ui.toast(audio.toggleMute() ? 'Sound off' : 'Sound on', 'Press M to toggle', '#cfeeff');
-  if (e.code === 'KeyG') { quality = quality === 'high' ? 'low' : 'high'; profile.d.quality = quality; applyQuality(); ui.toast(`Graphics: ${quality === 'high' ? 'High (bloom)' : 'Performance'}`, 'Press G to switch', '#cfeeff'); profile.save(); }
+  if (e.code === 'KeyG') { quality = QUALITY_ORDER[(QUALITY_ORDER.indexOf(quality) + 1) % 3]; profile.d.quality = quality; applyQuality(); ui.toast(`Graphics: ${QUALITY[quality].label}`, 'Press G to cycle High / Balanced / Performance', '#cfeeff'); profile.save(); }
   if (!started) return;
   if (e.code === 'Tab') togglePanel('scores');
   if (e.code === 'KeyL') togglePanel('logbook');
@@ -672,11 +709,11 @@ function readInput() {
 // ---- day / night ------------------------------------------------------------------------------------
 const C = (hex) => new THREE.Color(hex);
 const SKY = {
-  nightZ: C('#030816'), dayZ: C('#2f7fd9'), duskZ: C('#3a4f9a'),
-  nightH: C('#0c1730'), dayH: C('#a9d9f2'), duskH: C('#ff9d62'),
+  nightZ: C('#05102a'), dayZ: C('#2f7fd9'), duskZ: C('#3a4f9a'),
+  nightH: C('#17284a'), dayH: C('#a9d9f2'), duskH: C('#ff9d62'),
   stormDay: C('#56636e'), stormNight: C('#0a0f16'),
   sunLow: C('#ff8038'), sunHigh: C('#fff3dc'), moon: C('#9db8ff'),
-  deep: C('#0b5c8c'), shallow: C('#35d0c2'), foam: C('#ffffff'), stormSea: C('#1f3a48'),
+  deep: C('#0b5c8c'), shallow: C('#35d0c2'), foam: C('#ffffff'), stormSea: C('#1f3a48'), moonFoam: C('#9fb8e8'),
 };
 const sunDir = new THREE.Vector3();
 const _c = new THREE.Color();
@@ -721,14 +758,19 @@ function updateEnvironment(dt) {
   hemi.intensity = lerp(0.42, 1.05, day) * (1 - storm * 0.35) + weather.flashOut * 2.5;
   hemi.color.copy(env.uZenith.value).lerp(SKY.foam, 0.55);
 
-  const lum = lerp(0.1, 1, day);
+  const lum = lerp(0.2, 1, day);
+  scene.environmentIntensity = lerp(0.06, 0.3, day) * (1 - storm * 0.5);
   ocean.uniforms.uDeep.value.copy(SKY.deep).lerp(SKY.stormSea, storm * 0.7).multiplyScalar(lum);
   ocean.uniforms.uShallow.value.copy(SKY.shallow).multiplyScalar(lerp(0.16, 1, day) * (1 - storm * 0.4));
-  ocean.uniforms.uFoam.value.copy(SKY.foam).multiplyScalar(lerp(0.3, 1, day)).lerp(env.uHorizon.value, dusk * 0.3);
+  ocean.uniforms.uFoam.value.copy(SKY.foam).multiplyScalar(lerp(0.55, 1, day)).lerp(SKY.moonFoam, (1 - day) * 0.5).lerp(env.uHorizon.value, dusk * 0.3);
   world.gulls.mat.color.setScalar(lerp(0.2, 1, day));
   constellation.mat.uniforms.uNight.value = night * (1 - storm);
   constellation.lineMat.opacity = night * (1 - storm) * 0.45;
   grade.uniforms.uFlash.value = weather.flashOut;
+  islandUniforms.uTime.value = time;
+  islandUniforms.uWind.value = weather.windStrength + storm * 0.8;
+  islandUniforms.uGlow.value = smoothstep(0.25, 0.85, night + dusk * 0.3);
+  lighthouseBeamMat.uniforms.uIntensity.value = smoothstep(0.35, 0.9, night) * 0.32 * (1 - storm * 0.4);
 
   if (mode === 'voyage') {
     const pace = (keys.has('KeyT') && started && !ui.modalName ? 0.09 : 1 / 420) * (e < -0.1 ? 2.2 : 1);
@@ -750,6 +792,7 @@ const clockName = () => {
 };
 
 // ---- radar ---------------------------------------------------------------------------------------------
+const gaugeEl = document.getElementById('gauge');
 const radar = document.getElementById('radar');
 const rctx = radar.getContext('2d');
 function drawRadar() {
@@ -833,10 +876,29 @@ function drawRadar() {
   rctx.closePath();
   rctx.fill();
   rctx.restore();
-  rctx.fillStyle = 'rgba(255,255,255,0.75)';
-  rctx.font = '600 10px system-ui';
-  rctx.textAlign = 'center';
-  rctx.fillText('N', c, 12);
+  // Brass compass bezel with ticks and cardinal points.
+  const ring = rctx.createLinearGradient(0, 0, size, size);
+  ring.addColorStop(0, '#f4d58d'); ring.addColorStop(0.5, '#a97c35'); ring.addColorStop(1, '#e9c47a');
+  rctx.strokeStyle = ring; rctx.lineWidth = 3;
+  rctx.beginPath(); rctx.arc(c, c, c - 1.6, 0, Math.PI * 2); rctx.stroke();
+  rctx.strokeStyle = 'rgba(255, 232, 180, 0.55)';
+  for (let i = 0; i < 36; i++) {
+    const a = (i / 36) * Math.PI * 2, L = i % 9 === 0 ? 7 : i % 3 === 0 ? 4.5 : 2.5;
+    rctx.lineWidth = i % 9 === 0 ? 1.6 : 1;
+    rctx.beginPath();
+    rctx.moveTo(c + Math.sin(a) * (c - 3), c - Math.cos(a) * (c - 3));
+    rctx.lineTo(c + Math.sin(a) * (c - 3 - L), c - Math.cos(a) * (c - 3 - L));
+    rctx.stroke();
+  }
+  rctx.font = '700 9.5px system-ui';
+  rctx.textAlign = 'center'; rctx.textBaseline = 'middle';
+  // radar east is world -x (the map is mirrored to match the view), so E sits on the right
+  [['N', 0, '#ffd98a'], ['E', 1, '#e8f4ff'], ['S', 2, '#e8f4ff'], ['W', 3, '#e8f4ff']].forEach(([t, k, col]) => {
+    const a = (k / 4) * Math.PI * 2;
+    rctx.fillStyle = col;
+    rctx.fillText(t, c + Math.sin(a) * (c - 15), c - Math.cos(a) * (c - 15));
+  });
+  rctx.textBaseline = 'alphabetic';
 }
 
 // ---- saving -------------------------------------------------------------------------------------------
@@ -901,6 +963,8 @@ function resize() {
   renderer.setSize(w, h, false);
   composer.setPixelRatio(renderer.getPixelRatio());
   composer.setSize(w, h);
+  const pr = renderer.getPixelRatio();
+  fxaa.material.uniforms.resolution.value.set(1 / (w * pr), 1 / (h * pr));
   camera.aspect = w / h;
   camera.updateProjectionMatrix();
   constellation.mat.uniforms.uPx.value = renderer.getPixelRatio();
@@ -910,16 +974,34 @@ applyQuality();
 
 const clock = { last: performance.now(), elapsedTime: 0, getDelta() { const n = performance.now(); const d = (n - this.last) / 1000; this.last = n; this.elapsedTime += d; return d; } };
 const fwd = new THREE.Vector3();
+const _sRight = new THREE.Vector3(), _sUp = new THREE.Vector3();
 const want = new THREE.Vector3();
 let fishW = 0, sprayT = 0, wakeT = 0, saveT = 0, hudT = 0, frameN = 0, thudCool = 0, trackT = 0;
-const perf = { n: 0, slow: 0, last: 0, done: profile.d.quality === 'low' };
+const perf = { n: 0, slow: 0, last: 0, done: quality === 'low' };
 
 startMode('voyage', { begin: false });
 updateIntro();
 updateEnvironment(0);
+// Compile every material now, not the first time something new scrolls into view (hitches).
+renderer.compileAsync?.(scene, camera).catch(() => {});
 cam.pos.set(boat.position.x - 20, 9, boat.position.z - 16);
 
-function tick(dt) {
+// Conservative island height under a point (matches the terrain profile's envelope) + margin.
+function islandClearance(x, z) {
+  let y = -Infinity;
+  for (let i = 0; i < 4 && i < world.sorted.length; i++) {
+    const isl = world.sorted[i];
+    const u = Math.hypot(x - isl.x, z - isl.z) / (isl.R * 1.12);
+    if (u >= 1) continue;
+    let h;
+    if (u > 0.7) h = 1.3 * (1 - (u - 0.7) / 0.3);
+    else { const k = Math.min(1, (1 - u / 0.7) / 0.8); h = 1.3 + isl.H * 1.25 * k * k * (3 - 2 * k); }
+    y = Math.max(y, h * isl.spawn + 4);
+  }
+  return y;
+}
+
+function tick(dt, render = true) {
   time += dt;
   frameN++;
   env.uTime.value = time;
@@ -987,14 +1069,15 @@ function tick(dt) {
 
   // Wake foam
   fwd.set(Math.sin(boat.heading), 0, Math.cos(boat.heading));
+  trail.update(dt, bp.x - fwd.x * 3.2, bp.z - fwd.z * 3.2, boat.heading, boat.speed);
+  // Bow wave: small foam patches peeling off both sides of the stem.
   wakeT -= dt * sp;
-  if (sp > 2.5 && wakeT <= 0) {
-    wakeT = 1.5;
+  if (sp > 7 && wakeT <= 0) {
+    wakeT = 3.2;
     const k = sp / 26;
     for (const side of [-1, 1]) {
       const ox = fwd.z * side, oz = -fwd.x * side;
-      wake.emit(bp.x - fwd.x * 3.4 + ox * 0.7, bp.z - fwd.z * 3.4 + oz * 0.7, 1.2, 3 + k * 4.5, 2.2 + k * 2, ox * 1.6, oz * 1.6);
-      if (k > 0.35) wake.emit(bp.x + fwd.x * 2.6 + ox * 0.9, bp.z + fwd.z * 2.6 + oz * 0.9, 0.7, 2.4, 1.1, ox * 3.2 - fwd.x * 2, oz * 3.2 - fwd.z * 2);
+      wake.emit(bp.x + fwd.x * 2.8 + ox * 1.0, bp.z + fwd.z * 2.8 + oz * 1.0, 0.8, 2.2 + k * 1.5, 1.0, ox * 2.6 - fwd.x * 1.5, oz * 2.6 - fwd.z * 1.5);
     }
   }
   // Bow spray when the boat is really moving.
@@ -1032,6 +1115,9 @@ function tick(dt) {
   );
   cam.pos.lerp(want, 1 - Math.exp(-dt * (cam.drag ? 12 : 3.2)));
   cam.pos.y = Math.max(cam.pos.y, waveHeight(cam.pos.x, cam.pos.z, time) + 1.4);
+  // Keep the chase camera above island terrain so a hill never swallows the view.
+  const terrainY = islandClearance(cam.pos.x, cam.pos.z);
+  if (cam.pos.y < terrainY) cam.pos.y = Math.max(terrainY - 2, cam.pos.y + (terrainY - cam.pos.y) * Math.min(1, dt * 12));
   want.copy(bp).addScaledVector(fwd, 3.5);
   want.y += 3.2;
   if (cineW > 0) want.lerp(cine.target, cineW * 0.7);
@@ -1044,16 +1130,31 @@ function tick(dt) {
   camera.fov = lerp(camera.fov, 58 + (boat.boostT > 0 ? 7 : 0), Math.min(1, dt * 2));
   camera.updateProjectionMatrix();
   sky.position.copy(camera.position);
+  horizon.mesh.position.set(camera.position.x, 0, camera.position.z);
+  horizon.mat.uniforms.uAlpha.value = 1 - weather.fog * 0.8;
   constellation.g.position.copy(camera.position);
 
-  sun.target.position.copy(bp);
-  sun.position.copy(bp).addScaledVector(env.uLightDir.value, 260);
+  // Snap the shadow camera to whole shadow-map texels so shadow edges don't crawl as we sail.
+  {
+    const L = env.uLightDir.value;
+    _sRight.crossVectors(_sUp.set(0, 1, 0), L);
+    if (_sRight.lengthSq() < 1e-6) _sRight.set(1, 0, 0);
+    _sRight.normalize();
+    _sUp.crossVectors(L, _sRight).normalize();
+    const texel = (sun.shadow.camera.right - sun.shadow.camera.left) / sun.shadow.mapSize.x;
+    const r = Math.round(bp.dot(_sRight) / texel) * texel;
+    const u = Math.round(bp.dot(_sUp) / texel) * texel;
+    const d = bp.dot(L);
+    sun.target.position.copy(_sRight).multiplyScalar(r).addScaledVector(_sUp, u).addScaledVector(L, d);
+    sun.position.copy(sun.target.position).addScaledVector(L, 260);
+  }
 
   // HUD
   hudT -= dt;
   if (hudT <= 0 && started) {
     hudT = 0.1;
     ui.el.speed.textContent = Math.round(knots);
+    gaugeEl.style.setProperty('--v', Math.min(1, knots / 24).toFixed(3));
     ui.el.boost.style.opacity = boat.boostT > 0 ? 1 : 0;
     ui.el.leagues.textContent = (session.distance / 500).toFixed(1);
     ui.el.clock.textContent = clockName();
@@ -1095,8 +1196,9 @@ function tick(dt) {
   saveT += dt;
   if (saveT > 5 && started) { saveT = 0; saveAll(); }
 
+  if (!render) return;
   if (ui.catchOpen) studio.render(time);
-  if (quality === 'high' && innerWidth > 96 && innerHeight > 96) composer.render(dt);
+  if (QUALITY[quality].post && innerWidth > 96 && innerHeight > 96) composer.render(dt);
   else renderer.render(scene, camera);
 
   if (captureNext) {
@@ -1118,18 +1220,82 @@ function frame() {
     if (raw > 0 && raw < 0.2) { perf.n++; if (raw > 1 / 33) perf.slow++; }
     if (perf.n > 240) {
       perf.done = true;
-      if (quality === 'high' && perf.slow / perf.n > 0.7) {
-        quality = 'low'; profile.d.quality = quality; applyQuality();
-        ui.toast('Switched to performance graphics', 'Press G to turn bloom back on', '#cfeeff');
+      if (quality !== 'low' && perf.slow / perf.n > 0.6) {
+        quality = QUALITY_ORDER[QUALITY_ORDER.indexOf(quality) + 1]; profile.d.quality = quality; applyQuality();
+        perf.done = quality === 'low'; perf.n = 0; perf.slow = 0;
+        ui.toast(`Graphics lowered to ${QUALITY[quality].label}`, 'Running smoother. Press G to change.', '#cfeeff');
       }
     }
   }
-  tick(dt);
+  renderer.info.reset();
+  tick(paused ? 0 : dt);
   requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
 
 window.__game = {
   boat, get world() { return world; }, scene, camera, renderer, weather, wildlife, treasure, regatta, fishing, profile, session: () => session,
-  setTime: (t) => { tod = t; }, cam, refreshConstellation, studio, splash, advance: (sec) => { for (let i = 0; i < sec * 30; i++) tick(1 / 30); }, start: startMode,
+  setTime: (t) => { tod = t; }, cam, refreshConstellation, studio, splash, advance: (sec) => { for (let i = 0; i < sec * 30; i++) tick(1 / 30, i >= sec * 30 - 1); }, start: startMode,
+  setQuality: (q) => { quality = q; perf.done = true; applyQuality(); return QUALITY[q].label; },
+};
+
+// ---- QA hooks (used by the canvas inspector and automated captures) -------------------
+let paused = false;
+const QA_STATES = {
+  'sail-day': { tod: 0.36, weather: 'clear', speed: 18 },
+  'sail-sunset': { tod: 0.735, weather: 'clear', speed: 16 },
+  night: { tod: 0.0, weather: 'clear', speed: 12 },
+  storm: { tod: 0.45, weather: 'storm', speed: 20 },
+  fishing: { tod: 0.4, weather: 'clear', speed: 0, fish: true },
+  harbor: { tod: 0.77, weather: 'clear', speed: 4, harbor: true },
+  'harbor-day': { tod: 0.38, weather: 'clear', speed: 4, harbor: true },
+};
+window.__THREE_GAME_DIAGNOSTICS__ = {
+  get renderer() {
+    const i = renderer.info;
+    return { calls: i.render.calls, triangles: i.render.triangles, geometries: i.memory.geometries, textures: i.memory.textures, programs: i.programs?.length ?? null, quality, shadowMap: sun.shadow.mapSize.x, dpr: renderer.getPixelRatio() };
+  },
+  get state() {
+    return { mode, started, quality, weather: weather.kind, tod: +tod.toFixed(3), score: Math.round(session.score), islands: world.islands.length, spots: fishing.spots.list.length, dpr: renderer.getPixelRatio() };
+  },
+};
+window.__THREE_GAME_TEST_HOOKS__ = {
+  setPausedForScreenshot(p) { paused = !!p; },
+  seed(n) { profile.d.seed = n; },
+  setState(name) {
+    const st = QA_STATES[name];
+    if (!st) throw new Error(`Unknown state ${name}`);
+    if (!started || mode !== 'voyage') startMode('voyage');
+    ui.el.intro.style.display = 'none';
+    ui.el.hud.style.transition = 'none';
+    ui.el.hud.classList.add('on');
+    ui.closeModal(); ui.hideNote(); ui.hideCatch();
+    document.querySelectorAll('.toast').forEach((t) => t.remove());
+    tod = st.tod;
+    weather.snap(st.weather);
+    boat.heading = 0.6; boat.speed = st.speed; cam.yaw = 0; cam.pitch = 0.3;
+    if (st.harbor) {
+      for (let i = 0; i < 4; i++) tick(1 / 30, false);
+      const target = world.islands.filter((i) => i.settled || i.lighthouse).sort((a, b) => Math.hypot(a.x - boat.position.x, a.z - boat.position.z) - Math.hypot(b.x - boat.position.x, b.z - boat.position.z))[0];
+      if (target) {
+        const a = 2.2;
+        boat.position.set(target.x + Math.sin(a) * (target.shoreR + 34), 0, target.z + Math.cos(a) * (target.shoreR + 34));
+        boat.heading = a + Math.PI + 0.9;
+        trail.clear();
+      }
+      for (let i = 0; i < 60; i++) { boat.speed = st.speed; tick(1 / 30, false); }
+      cam.yaw = -0.9; cam.pitch = 0.22;
+      for (let i = 0; i < 60; i++) tick(1 / 30, false);
+    } else if (st.fish) {
+      const spot = fishing.spots.list[0];
+      if (spot) { boat.position.set(spot.x - Math.sin(0.6) * 16, 0, spot.z - Math.cos(0.6) * 16); trail.clear(); }
+      for (let i = 0; i < 30; i++) tick(1 / 30, false);
+      fishing.cancel();
+      fishing.action(boat, { shallows: false, deep: true, night: false, storm: false, rod: 0 });
+      for (let i = 0; i < 90; i++) tick(1 / 30, false);
+    } else {
+      for (let i = 0; i < 90; i++) { boat.speed = Math.max(boat.speed, st.speed); tick(1 / 30, false); }
+    }
+    return { state: name };
+  },
 };

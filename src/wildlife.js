@@ -98,6 +98,7 @@ export class Wildlife {
     this.ghostLight.position.y = 8;
     this.ghost.add(this.ghostLight);
     this.ghost.visible = false;
+    this.ghost.traverse((o) => { o.renderOrder = 3; }); // additive, no depth write: must draw after the sea
     scene.add(this.ghost);
     this.ghostS = { active: false, t: 0, cool: 30, h: 0, fade: 0, caught: false, nightUsed: false };
 
