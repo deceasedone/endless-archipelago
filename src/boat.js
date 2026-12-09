@@ -52,7 +52,7 @@ export function buildHull(hullHex = '#1d4f7c') {
 }
 
 // Triangular sail with a soft belly so flat shading gives it facets.
-export function sailGeometry(tack, clew, head, bulge, n = 5) {
+export function sailGeometry(tack, clew, head, bulge, n = 8) {
   const P = (i, j) => {
     const a = i / n, bb = j / n, c = 1 - a - bb;
     const p = tack.clone()
@@ -62,15 +62,20 @@ export function sailGeometry(tack, clew, head, bulge, n = 5) {
     return p;
   };
   const pos = [];
-  const push = (...vs) => vs.forEach((v) => pos.push(v.x, v.y, v.z));
+  const col = [];
+  const push = (shade, ...vs) => vs.forEach((v) => { pos.push(v.x, v.y, v.z); col.push(shade, shade, shade); });
   for (let i = 0; i < n; i++) {
+    // alternate cloth panels, with the foot and leech panels slightly darker (reinforcement)
+    const shade = (i % 2 ? 0.93 : 1.0) * (i === 0 ? 0.88 : 1);
     for (let j = 0; j < n - i; j++) {
-      push(P(i, j), P(i, j + 1), P(i + 1, j));
-      if (j < n - i - 1) push(P(i, j + 1), P(i + 1, j + 1), P(i + 1, j));
+      const edge = j === n - i - 1 ? 0.9 : 1;
+      push(shade * edge, P(i, j), P(i, j + 1), P(i + 1, j));
+      if (j < n - i - 1) push(shade, P(i, j + 1), P(i + 1, j + 1), P(i + 1, j));
     }
   }
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
   g.computeVertexNormals();
   return g;
 }
@@ -100,8 +105,8 @@ export class Boat {
     this.hull.receiveShadow = true;
     this.model.add(this.hull);
 
-    this.sailMat = new THREE.MeshStandardMaterial({ color: '#fff6e2', emissive: '#3a352c', flatShading: true, roughness: 0.9, side: THREE.DoubleSide });
-    this.jibMat = new THREE.MeshStandardMaterial({ color: '#f0733c', flatShading: true, roughness: 0.9, side: THREE.DoubleSide });
+    this.sailMat = new THREE.MeshStandardMaterial({ color: '#fff6e2', emissive: '#3a352c', vertexColors: true, flatShading: true, roughness: 0.85, side: THREE.DoubleSide, envMapIntensity: 0.4 });
+    this.jibMat = new THREE.MeshStandardMaterial({ color: '#f0733c', vertexColors: true, flatShading: true, roughness: 0.85, side: THREE.DoubleSide, envMapIntensity: 0.4 });
 
     this.mainPivot = new THREE.Group();
     this.mainPivot.position.set(0, 0, 0.6);
@@ -133,6 +138,8 @@ export class Boat {
     this.lanternLight.position.set(0, 3.0, -3.05);
     this.model.add(this.lanternLight);
 
+    this._addFittings();
+
     this.heading = 0;
     this.speed = 0;
     this.turnRate = 0;
@@ -143,6 +150,76 @@ export class Boat {
     this.pitch = 0;
     this.roll = 0;
     this.windCos = 0;
+  }
+
+  // Standing rigging, rails, portholes, fenders and deck gear: the details that sell scale.
+  _addFittings() {
+    const m = this.model;
+    const metal = new THREE.MeshStandardMaterial({ color: '#c9ccd1', metalness: 0.9, roughness: 0.3 });
+    const rope = new THREE.MeshStandardMaterial({ color: '#d8c49a', roughness: 0.9 });
+    const dark = new THREE.MeshStandardMaterial({ color: '#2a2622', roughness: 0.6 });
+    // spreaders
+    const spreader = new THREE.Mesh(new THREE.BoxGeometry(2.0, 0.06, 0.08), dark);
+    spreader.position.set(0, 5.6, 0.6);
+    m.add(spreader);
+    // standing rigging as one line set
+    const P = (x, y, z) => [x, y, z];
+    const top = P(0, 8.6, 0.6), spL = P(1.0, 5.6, 0.6), spR = P(-1.0, 5.6, 0.6);
+    const segs = [
+      [top, P(0, 1.45, 4.95)], // forestay
+      [top, P(0, 1.25, -3.15)], // backstay
+      [top, spL], [spL, P(1.25, 1.0, 0.3)], [top, spR], [spR, P(-1.25, 1.0, 0.3)], // cap shrouds
+      [P(0, 5.6, 0.6), P(1.25, 1.0, 1.0)], [P(0, 5.6, 0.6), P(-1.25, 1.0, 1.0)], // lowers
+    ];
+    const pts = segs.flat().flat();
+    const rig = new THREE.LineSegments(new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(pts, 3)), new THREE.LineBasicMaterial({ color: '#2b2a28' }));
+    m.add(rig);
+    // stanchions and lifelines along both sides
+    const stanGeo = new THREE.CylinderGeometry(0.025, 0.025, 0.55, 4);
+    const rails = [];
+    const sides = [[-2.6, 1.08, 1.0], [-1.2, 1.32, 0.93], [0.4, 1.29, 0.93], [1.9, 0.98, 1.03]];
+    for (const sd of [1, -1]) {
+      let prev = null;
+      for (const [z, w, y] of sides) {
+        const st = new THREE.Mesh(stanGeo, metal);
+        st.position.set(sd * w, y + 0.27, z);
+        m.add(st);
+        const p = [sd * w, y + 0.54, z];
+        if (prev) rails.push(...prev, ...p);
+        prev = p;
+      }
+      rails.push(...prev, 0, 1.85, 4.05); // to the bow pulpit
+    }
+    m.add(new THREE.LineSegments(new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(rails, 3)), new THREE.LineBasicMaterial({ color: '#d0d4da' })));
+    // portholes on the cabin: dark glass by day, warm glow at night (shares the lantern material)
+    const portGeo = new THREE.CircleGeometry(0.12, 10);
+    for (const sd of [1, -1]) {
+      for (const z of [-1.85, -1.2]) {
+        const ph = new THREE.Mesh(portGeo, this.lanternMat);
+        ph.position.set(sd * 0.76, 1.05, z);
+        ph.rotation.y = sd * Math.PI / 2;
+        m.add(ph);
+      }
+    }
+    // life ring on the cabin back, fenders over the side, a coil of rope on deck
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(0.26, 0.07, 6, 16), new THREE.MeshStandardMaterial({ color: '#f04a3a', roughness: 0.6 }));
+    ring.position.set(0, 1.05, -2.37);
+    m.add(ring);
+    const fenderGeo = new THREE.CapsuleGeometry(0.12, 0.35, 3, 8);
+    const fenderMat = new THREE.MeshStandardMaterial({ color: '#f2f2ee', roughness: 0.5 });
+    for (const [x, z] of [[1.36, -0.6], [-1.36, 0.9]]) {
+      const f = new THREE.Mesh(fenderGeo, fenderMat);
+      f.position.set(x, 0.55, z);
+      m.add(f);
+    }
+    const coil = new THREE.Mesh(new THREE.TorusGeometry(0.24, 0.06, 5, 14), rope);
+    coil.rotation.x = Math.PI / 2;
+    coil.position.set(0.45, 0.88, 2.2);
+    m.add(coil);
+    // bow cleat and stern rail post
+    const cleat = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.08, 0.08), metal);
+    cleat.position.set(0, 1.42, 3.8);
+    m.add(cleat);
   }
 
   get position() { return this.group.position; }
@@ -219,8 +296,8 @@ export class Boat {
     this.flag.rotation.y = Math.atan2(Math.sin(fa), Math.cos(fa)) + Math.sin(time * 6) * 0.25;
 
     const lamp = mods.lantern ?? 1;
-    this.lanternMat.emissiveIntensity = 0.4 + night * 2.6 * lamp;
-    this.lanternLight.intensity = night * 60 * lamp;
-    this.lanternLight.distance = 45 * (0.6 + 0.4 * lamp);
+    this.lanternMat.emissiveIntensity = 0.4 + night * 3.2 * lamp;
+    this.lanternLight.intensity = night * 16 * lamp;
+    this.lanternLight.distance = 34 * (0.6 + 0.4 * lamp);
   }
 }
