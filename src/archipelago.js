@@ -13,6 +13,10 @@ const PAL = {
   rock: col('#8b867a'), peak: col('#b9b4a8'), trunk: col('#8a6237'), frond: col('#2f9f52'),
   frond2: col('#57b947'), stone: col('#9a968c'), stoneDark: col('#77736b'), bush: col('#2f8a3f'),
   coconut: col('#5b3d22'), flower: col('#ff6fa8'), flower2: col('#ffd34d'),
+  plank: col('#a57a4e'), plankDark: col('#6e4e30'), thatch: col('#c9a25a'), thatchDark: col('#9c7a3c'), wall: col('#d9c29a'),
+  window: col('#ffc46b'), lamp: col('#ffe2a0'), white: col('#f1ede4'), red: col('#c8433a'), rib: col('#4f3a28'),
+  coral: [col('#ff7f9e'), col('#ff9e5e'), col('#c88cff'), col('#ffd36b'), col('#ff6f6f')], weed: col('#4f8a3a'), weed2: col('#7aa83f'),
+  drift: col('#b8a48a'),
 };
 
 const SYL_A = ['Ka', 'Mo', 'Lu', 'Ta', 'Ni', 'Vo', 'Sa', 'Ae', 'Io', 'Ha', 'Ke', 'Ra', 'Pua', 'Tei', 'Wai', 'Nu', 'Lo', 'Mi', 'Ora', 'Ulu', 'Fe', 'Ma', 'Re'];
@@ -33,7 +37,25 @@ const _s = new THREE.Vector3(1, 1, 1);
 const _a = new THREE.Vector3();
 const V = (x, y, z) => new THREE.Vector3(x, y, z);
 
-const islandMaterial = new THREE.MeshStandardMaterial({ vertexColors: true, flatShading: true, roughness: 0.95, side: THREE.DoubleSide });
+const islandMaterial = new THREE.MeshStandardMaterial({ vertexColors: true, flatShading: true, roughness: 0.9, side: THREE.DoubleSide, envMapIntensity: 0.6 });
+// Palms and seaweed sway in the wind (aSway weight); windows and lamps glow at night (aGlow mask).
+export const islandUniforms = { uTime: { value: 0 }, uWind: { value: 0.5 }, uGlow: { value: 0 } };
+islandMaterial.onBeforeCompile = (sh) => {
+  Object.assign(sh.uniforms, islandUniforms);
+  sh.vertexShader = 'attribute float aSway;\nattribute float aGlow;\nvarying float vGlow;\nuniform float uTime, uWind;\n' + sh.vertexShader.replace('#include <begin_vertex>', `#include <begin_vertex>
+    vGlow = aGlow;
+    if (aSway > 0.0) {
+      vec4 swp = modelMatrix * vec4(position, 1.0);
+      float ph = swp.x * 0.05 + swp.z * 0.04;
+      float gust = sin(uTime * 1.3 + ph) + 0.45 * sin(uTime * 2.9 + ph * 1.7);
+      transformed.x += gust * 0.2 * aSway * (0.4 + uWind);
+      transformed.z += cos(uTime * 1.05 + ph) * 0.14 * aSway * (0.4 + uWind);
+      transformed.y -= abs(gust) * 0.05 * aSway * aSway;
+    }`);
+  sh.fragmentShader = 'varying float vGlow;\nuniform float uGlow;\n' + sh.fragmentShader.replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
+    totalEmissiveRadiance += vColor.rgb * vGlow * (0.15 + uGlow * 3.2);`);
+};
+islandMaterial.customProgramCacheKey = () => 'island-sway-glow';
 
 // ---- decoration helpers ---------------------------------------------------
 function addPalm(b, rng, x, y, z, scale) {
@@ -46,6 +68,8 @@ function addPalm(b, rng, x, y, z, scale) {
     const t = i / segs;
     pts.push(V(x + Math.cos(la) * bend * t * t, y - 0.5 + h * t, z + Math.sin(la) * bend * t * t));
   }
+  const y0 = y - 0.5;
+  b.sway = (v) => Math.max(0, (v.y - y0) / h) ** 2 * (1.6 / Math.max(0.8, scale));
   for (let i = 0; i < segs; i++) {
     const a = pts[i], c = pts[i + 1];
     _a.subVectors(c, a);
@@ -79,6 +103,7 @@ function addPalm(b, rng, x, y, z, scale) {
     _m.makeTranslation(top.x + (rng() - 0.5) * 0.6, top.y - 0.35, top.z + (rng() - 0.5) * 0.6);
     b.add(new THREE.IcosahedronGeometry(0.26 * scale, 0), _m, PAL.coconut, 0.1);
   }
+  b.sway = 0;
 }
 
 function addBlob(b, rng, x, y, z, sx, sy, sz, color) {
@@ -107,6 +132,146 @@ function addShrineStone(b, rng, y) {
       b.add(new THREE.BoxGeometry(1.1, 0.3, 1.1), _m, PAL.stoneDark, 0.1);
     }
   }
+}
+
+
+// ---- world kit: reefs, docks, huts, lighthouses, wrecks, driftwood ------------------------
+const box = (b, x, y, z, sx, sy, sz, color, ry = 0, rx = 0, rz = 0) => {
+  _q.setFromEuler(new THREE.Euler(rx, ry, rz));
+  _m.compose(V(x, y, z), _q, _s);
+  b.add(new THREE.BoxGeometry(sx, sy, sz), _m, color, 0.08);
+};
+const cyl = (b, x, y, z, r0, r1, hgt, seg, color, rx = 0, ry = 0, rz = 0) => {
+  _q.setFromEuler(new THREE.Euler(rx, ry, rz));
+  _m.compose(V(x, y, z), _q, _s);
+  b.add(new THREE.CylinderGeometry(r1, r0, hgt, seg), _m, color, 0.08);
+};
+
+// Coral heads and swaying kelp in the turquoise shallows, seen through the clear water.
+function addReef(b, rng, R, heightAt) {
+  const n = 10 + Math.floor(rng() * 10);
+  for (let i = 0; i < n; i++) {
+    const a = rng() * Math.PI * 2, u = 0.84 + rng() * 0.13;
+    const lx = Math.cos(a) * u * R, lz = Math.sin(a) * u * R;
+    const y = heightAt(lx, lz);
+    if (y > -0.8) continue;
+    const c = PAL.coral[Math.floor(rng() * PAL.coral.length)];
+    const s = 0.5 + rng() * 0.9;
+    if (rng() < 0.5) addBlob(b, rng, lx, y + s * 0.4, lz, s * 1.3, s * 0.7, s * 1.1, c);
+    else for (let k = 0; k < 4; k++) cyl(b, lx + (rng() - 0.5) * s, y + s * 0.6, lz + (rng() - 0.5) * s, 0.12 * s, 0.05 * s, s * 1.4, 4, c, (rng() - 0.5) * 0.8, 0, (rng() - 0.5) * 0.8);
+  }
+  const weeds = 8 + Math.floor(rng() * 8);
+  for (let i = 0; i < weeds; i++) {
+    const a = rng() * Math.PI * 2, u = 0.82 + rng() * 0.14;
+    const lx = Math.cos(a) * u * R, lz = Math.sin(a) * u * R;
+    const y = heightAt(lx, lz);
+    if (y > -1.2) continue;
+    const hgt = Math.min(-y - 0.3, 1.5 + rng() * 2);
+    b.sway = (v) => Math.max(0, (v.y - y) / hgt) * 1.4;
+    const c = rng() < 0.5 ? PAL.weed : PAL.weed2;
+    for (let k = 0; k < 3; k++) {
+      const ox = lx + (rng() - 0.5) * 0.8, oz = lz + (rng() - 0.5) * 0.8, r = rng() * 3;
+      const dx = Math.cos(r) * 0.18, dz = Math.sin(r) * 0.18;
+      b.tri(V(ox - dx, y, oz - dz), V(ox + dx, y, oz + dz), V(ox, y + hgt, oz), c, 0.1);
+    }
+    b.sway = 0;
+  }
+}
+
+// A plank pier on posts reaching out past the surf, with a lantern at the end.
+function addDock(b, rng, R, heightAt, a) {
+  const u0 = 0.6, u1 = 0.98;
+  const dx = Math.cos(a), dz = Math.sin(a);
+  const deck = 1.55;
+  const len = (u1 - u0) * R;
+  const cx = dx * (u0 + u1) / 2 * R, cz = dz * (u0 + u1) / 2 * R;
+  const ry = -a + Math.PI / 2;
+  const planks = Math.floor(len / 0.7);
+  for (let i = 0; i < planks; i++) {
+    const t = (i + 0.5) / planks;
+    const px = dx * (u0 * R + t * len), pz = dz * (u0 * R + t * len);
+    box(b, px, deck, pz, 2.6, 0.14, 0.62, i % 3 ? PAL.plank : PAL.plankDark, ry, 0, (rng() - 0.5) * 0.04);
+  }
+  for (let i = 0; i <= Math.floor(len / 3); i++) {
+    const t = i / Math.floor(len / 3);
+    const px = dx * (u0 * R + t * len), pz = dz * (u0 * R + t * len);
+    for (const sd of [1, -1]) {
+      const ox = px + -dz * sd * 1.15, oz = pz + dx * sd * 1.15;
+      const ground = Math.max(-5, heightAt(ox, oz));
+      cyl(b, ox, (deck + 0.6 + ground) / 2, oz, 0.14, 0.12, deck + 0.6 - ground, 5, PAL.plankDark);
+    }
+  }
+  // lantern post at the end
+  const ex = dx * u1 * R, ez = dz * u1 * R;
+  cyl(b, ex - dz * 1.15, deck + 1.3, ez + dx * 1.15, 0.08, 0.07, 2.4, 5, PAL.plankDark);
+  b.glow = 1;
+  box(b, ex - dz * 1.15, deck + 2.6, ez + dx * 1.15, 0.36, 0.42, 0.36, PAL.lamp);
+  b.glow = 0;
+  void cx; void cz;
+}
+
+// Stilt hut with a thatched roof and a window that lights up at dusk.
+function addHut(b, rng, x, y, z, ry) {
+  const H = 1.2;
+  for (const [ox, oz] of [[-1.3, -1.1], [1.3, -1.1], [-1.3, 1.1], [1.3, 1.1]]) {
+    const c = Math.cos(ry), s = Math.sin(ry);
+    cyl(b, x + ox * c - oz * s, y + H / 2 - 0.3, z + ox * s + oz * c, 0.13, 0.11, H + 0.6, 5, PAL.plankDark);
+  }
+  box(b, x, y + H, z, 3.2, 0.2, 2.8, PAL.plank, ry);
+  box(b, x, y + H + 1.05, z, 2.6, 1.9, 2.2, PAL.wall, ry);
+  // roof: four-sided thatch cone, offset so the eaves overhang
+  _q.setFromEuler(new THREE.Euler(0, ry + Math.PI / 4, 0));
+  _m.compose(V(x, y + H + 2.75, z), _q, V(1, 1, 0.9));
+  b.add(new THREE.ConeGeometry(2.6, 1.9, 4), _m, rng() < 0.5 ? PAL.thatch : PAL.thatchDark, 0.1);
+  const c = Math.cos(ry), s = Math.sin(ry);
+  const fx = -s, fz = c; // front normal (local +z)
+  box(b, x + fx * 1.11, y + H + 0.75, z + fz * 1.11, 0.7, 1.3, 0.06, PAL.plankDark, ry);
+  b.glow = 1;
+  box(b, x + fx * 1.11 + c * 0.85, y + H + 1.25, z + fz * 1.11 + s * 0.85, 0.55, 0.5, 0.06, PAL.window, ry);
+  box(b, x - fx * 1.11 - c * 0.6, y + H + 1.25, z - fz * 1.11 - s * 0.6, 0.55, 0.5, 0.06, PAL.window, ry);
+  b.glow = 0;
+}
+
+function addLighthouse(b, x, y, z) {
+  const bands = 5, segH = 2.4;
+  for (let i = 0; i < bands; i++) {
+    const r0 = 1.9 - i * 0.22, r1 = 1.9 - (i + 1) * 0.22;
+    cyl(b, x, y + segH * (i + 0.5), z, r0, r1, segH, 10, i % 2 ? PAL.red : PAL.white);
+  }
+  const top = y + segH * bands;
+  cyl(b, x, top + 0.15, z, 1.55, 1.55, 0.3, 12, PAL.stoneDark);
+  for (let i = 0; i < 10; i++) { const a = (i / 10) * Math.PI * 2; cyl(b, x + Math.cos(a) * 1.4, top + 0.65, z + Math.sin(a) * 1.4, 0.04, 0.04, 0.7, 4, PAL.stoneDark); }
+  b.glow = 1;
+  cyl(b, x, top + 1.1, z, 0.75, 0.75, 1.5, 8, PAL.lamp);
+  b.glow = 0;
+  _m.makeTranslation(x, top + 2.4, z);
+  b.add(new THREE.ConeGeometry(1.05, 1.2, 8), _m, PAL.red, 0.05);
+  return top + 1.1;
+}
+
+// The ribs of an old wreck half-buried in a sandbar.
+function addWreck(b, rng, x, y, z, ry) {
+  const c = Math.cos(ry), s = Math.sin(ry);
+  const L = 9;
+  box(b, x, y + 0.2, z, 0.4, 0.4, L, PAL.rib, ry, 0.05, 0.25);
+  for (let i = 0; i < 7; i++) {
+    const t = (i / 6 - 0.5) * L * 0.85;
+    const w = 1.9 * Math.sin(Math.PI * (0.15 + 0.7 * (i / 6)));
+    for (const sd of [1, -1]) {
+      if (rng() < 0.2) continue;
+      for (let k = 0; k < 3; k++) {
+        const ang = (k / 3) * 1.1;
+        const lx = sd * Math.sin(ang + 0.3) * w, ly = 0.3 + Math.cos(ang + 0.3) * w * 0.9 - 0.4;
+        box(b, x + lx * c + t * s, y + ly + (sd > 0 ? 0.3 : 0), z - lx * s + t * c, 0.25, 1.1, 0.25, PAL.rib, ry, 0, sd * (ang + 0.3));
+      }
+    }
+  }
+  cyl(b, x + s * 1.5, y + 2, z + c * 1.5, 0.2, 0.16, 4, 6, PAL.rib, 0.35, ry, 0.2);
+  for (let i = 0; i < 5; i++) box(b, x + (rng() - 0.5) * 6, y + 0.15, z + (rng() - 0.5) * 6, 1.6 + rng(), 0.12, 0.35, PAL.plankDark, rng() * 3, 0, 0.1);
+}
+
+function addDriftwood(b, rng, x, y, z) {
+  cyl(b, x, y + 0.2, z, 0.22, 0.17, 2.2 + rng() * 1.6, 6, PAL.drift, Math.PI / 2, rng() * Math.PI, 0.05);
 }
 
 // ---- shared dynamic bits --------------------------------------------------
@@ -146,6 +311,20 @@ function bottleAsset(kind) {
   return (bottleAssets[kind] = { geo: b.build(), mat, halo });
 }
 const haloGeo = new THREE.OctahedronGeometry(0.38, 0);
+// Lighthouse sweep: two opposed cones of additive light, visible after dusk.
+const lighthouseBeamGeo = (() => {
+  const g = new THREE.CylinderGeometry(9, 0.6, 120, 12, 1, true);
+  g.translate(0, 60, 0);
+  g.rotateZ(Math.PI / 2);
+  const g2 = g.clone(); g2.rotateY(Math.PI);
+  const merged = new THREE.BufferGeometry();
+  const p1 = g.toNonIndexed().attributes, p2 = g2.toNonIndexed().attributes;
+  merged.setAttribute('position', new THREE.Float32BufferAttribute([...p1.position.array, ...p2.position.array], 3));
+  merged.setAttribute('uv', new THREE.Float32BufferAttribute([...p1.uv.array, ...p2.uv.array], 2));
+  return merged;
+})();
+export const lighthouseBeamMat = makeBeamMaterial('#fff0c0');
+lighthouseBeamMat.uniforms.uIntensity.value = 0;
 
 function pickBottleKind(r) {
   if (r < 0.04) return 'golden';
@@ -190,6 +369,8 @@ export class Archipelago {
   _generate(cx, cz) {
     const key = `${cx},${cz}`;
     const rng = mulberry32(hash2(cx, cz, this.seed));
+    // Decoration has its own stream so gameplay (shrines, names, bottles) stays stable across versions.
+    const drng = mulberry32(hash2(cx, cz, this.seed ^ 0x5bd1e995));
     const cell = { key, cx, cz, island: null, bottle: null };
     const forced = cx === 0 && cz === 1;
     const home = cx === 0 && cz === 0;
@@ -295,6 +476,36 @@ export class Archipelago {
         }
       }
     }
+    // Shallows: coral and kelp around anything bigger than a sandbar.
+    if (type !== 'sandbar' || drng() < 0.5) addReef(b, drng, R, heightAt);
+    // Driftwood on the beach.
+    for (let i = 0, n = 1 + Math.floor(drng() * 3); i < n; i++) {
+      const a = drng() * 6.28, u = 0.6 + drng() * 0.08;
+      addDriftwood(b, drng, Math.cos(a) * u * R, heightAt(Math.cos(a) * u * R, Math.sin(a) * u * R), Math.sin(a) * u * R);
+    }
+    // Settlements: lush islands (always for "Port"/"Haven" names) get a pier and stilt huts.
+    const settled = type === 'lush' && drng() < 0.45;
+    let lighthouseY = null;
+    if (settled) {
+      const da = drng() * Math.PI * 2;
+      addDock(b, drng, R, heightAt, da);
+      const huts = 1 + Math.floor(drng() * 3);
+      for (let i = 0; i < huts; i++) {
+        const a = da + (i - (huts - 1) / 2) * 0.45 + (drng() - 0.5) * 0.1;
+        const u = 0.5 + drng() * 0.08;
+        const hx = Math.cos(a) * u * R, hz = Math.sin(a) * u * R;
+        addHut(b, drng, hx, heightAt(hx, hz), hz, -a + Math.PI / 2 + Math.PI);
+      }
+    }
+    if (type === 'peak' && drng() < 0.55) {
+      const a = drng() * Math.PI * 2, u = 0.42;
+      const lx = Math.cos(a) * u * R, lz = Math.sin(a) * u * R;
+      lighthouseY = { x: lx, z: lz, y: addLighthouse(b, lx, heightAt(lx, lz) - 0.3, lz) };
+    }
+    if (type === 'sandbar' && drng() < 0.4) {
+      const a = drng() * Math.PI * 2, u = 0.35;
+      addWreck(b, drng, Math.cos(a) * u * R, heightAt(Math.cos(a) * u * R, Math.sin(a) * u * R) - 0.6, Math.sin(a) * u * R, drng() * Math.PI);
+    }
     if (hasShrine) addShrineStone(b, rng, top);
 
     const root = new THREE.Group();
@@ -308,7 +519,16 @@ export class Archipelago {
       key, x, z, R, H, type, shoreR: R * SHORE, root, mesh, spawn: 0,
       name: FORMS[Math.floor(rng() * FORMS.length)](SYL_A[Math.floor(rng() * SYL_A.length)] + SYL_B[Math.floor(rng() * SYL_B.length)]),
       shrine: null,
+      lighthouse: null,
+      settled,
     };
+    if (lighthouseY) {
+      const beam = new THREE.Mesh(lighthouseBeamGeo, lighthouseBeamMat);
+      beam.position.set(lighthouseY.x, lighthouseY.y, lighthouseY.z);
+      beam.renderOrder = 3;
+      root.add(beam);
+      island.lighthouse = beam;
+    }
 
     if (hasShrine) {
       const aspect = ASPECTS[Math.floor(rng() * ASPECTS.length)];
@@ -424,6 +644,7 @@ export class Archipelago {
 
     let nearest = null, nd = Infinity;
     for (const isl of this.islands) {
+      if (isl.lighthouse) isl.lighthouse.rotation.y = time * 0.6 + isl.x * 0.01;
       if (isl.spawn < 1) {
         isl.spawn = Math.min(1, isl.spawn + dt / 1.6);
         const e = 1 - Math.pow(1 - isl.spawn, 3);
