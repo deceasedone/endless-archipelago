@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2f7fd9" />
+      <stop offset="1" stop-color="#a9d9f2" />
+    </linearGradient>
+    <linearGradient id="sea" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1a7fb0" />
+      <stop offset="1" stop-color="#0b3f66" />
+    </linearGradient>
+  </defs>
+  <circle cx="32" cy="32" r="31" fill="url(#sky)" />
+  <circle cx="32" cy="32" r="30" fill="none" stroke="#e2b866" stroke-width="2.5" />
+  <!-- sails -->
+  <path d="M33 10 L33 42 L50 42 Z" fill="#fff6e2" />
+  <path d="M31 14 L31 42 L18 42 Z" fill="#f0733c" />
+  <rect x="31" y="9" width="2" height="34" fill="#5a3d22" />
+  <path d="M33 9 L41 11.5 L33 14 Z" fill="#e2413a" />
+  <!-- hull -->
+  <path d="M14 43 L52 43 L46 50 L19 50 Z" fill="#1d4f7c" />
+  <path d="M14 43 L52 43 L51 45 L15 45 Z" fill="#f6f0e4" />
+  <!-- sea -->
+  <clipPath id="disc"><circle cx="32" cy="32" r="29" /></clipPath>
+  <g clip-path="url(#disc)">
+    <path d="M0 50 Q8 46 16 50 T32 50 T48 50 T64 50 V64 H0 Z" fill="url(#sea)" />
+    <path d="M4 54 Q10 52 16 54 M26 57 Q32 55 38 57 M46 53 Q52 51 58 53" stroke="#8fe3ff" stroke-width="1.6" fill="none" stroke-linecap="round" />
+  </g>
+</svg>
