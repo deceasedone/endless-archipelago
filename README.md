@@ -32,7 +32,7 @@ npm run build
 | `Tab` | Scorecard |
 | `P` | Photo mode |
 | `T` | Let time pass |
-| `G` | Graphics quality |
+| `G` | Cycle graphics: High / Balanced / Performance |
 | `M` | Mute |
 
 Gamepads and touch screens work too.
@@ -51,6 +51,15 @@ Gamepads and touch screens work too.
 - **Progression:** a live score with chain combos, pearls, boat upgrades, sail colours, daily bounties, milestones, a logbook and local high scores.
 
 Progress is saved in your browser (`localStorage`).
+
+## Graphics and performance
+
+- **Water:** a baked noise normal map for ripples, crest glow, storm whitecaps and a Kelvin-style foam wake. The ocean grid is dense near the boat and sparse at the horizon (about 97k triangles).
+- **Rendering:** a half-float HDR post chain with selective bloom and FXAA anti-aliasing, soft image-based lighting, and moonlit nights with glowing windows, lanterns and lighthouse beams.
+- **World:** coral and swaying kelp in the shallows, piers and stilt huts, lighthouses, wrecks, driftwood, and distant island silhouettes on the horizon.
+- **Quality tiers:** High and Balanced (bloom + FXAA; High has sharper resolution and shadows) and Performance (no post-processing). Phones start on Balanced, and the game steps down automatically if frames run slow.
+
+Before/after captures, renderer counts and GPU timings are in [`artifacts/final-evidence.md`](artifacts/final-evidence.md).
 
 ## Project layout
 
