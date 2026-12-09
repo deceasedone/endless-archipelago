@@ -3,3 +3,5 @@ dist/
 .claude/
 .DS_Store
 *.log
+artifacts/baseline-dist/
+artifacts/canvas-inspection/

@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "runId": "pass-6",
+  "captures": [
+    {
+      "mode": "desktop",
+      "state": "sail-day",
+      "report": "artifacts/canvas-inspection/pass-6/desktop-sail-day.json"
+    },
+    {
+      "mode": "desktop",
+      "state": "sail-sunset",
+      "report": "artifacts/canvas-inspection/pass-6/desktop-sail-sunset.json"
+    },
+    {
+      "mode": "desktop",
+      "state": "night",
+      "report": "artifacts/canvas-inspection/pass-6/desktop-night.json"
+    },
+    {
+      "mode": "desktop",
+      "state": "storm",
+      "report": "artifacts/canvas-inspection/pass-6/desktop-storm.json"
+    },
+    {
+      "mode": "desktop",
+      "state": "fishing",
+      "report": "artifacts/canvas-inspection/pass-6/desktop-fishing.json"
+    },
+    {
+      "mode": "desktop",
+      "state": "harbor",
+      "report": "artifacts/canvas-inspection/pass-6/desktop-harbor.json"
+    },
+    {
+      "mode": "desktop",
+      "state": "harbor-day",
+      "report": "artifacts/canvas-inspection/pass-6/desktop-harbor-day.json"
+    },
+    {
+      "mode": "mobile",
+      "state": "sail-day",
+      "report": "artifacts/canvas-inspection/pass-6/mobile-sail-day.json"
+    },
+    {
+      "mode": "mobile",
+      "state": "harbor-day",
+      "report": "artifacts/canvas-inspection/pass-6/mobile-harbor-day.json"
+    }
+  ]
+}
